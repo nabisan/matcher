@@ -1,0 +1,17 @@
+#+OPTIONS: ^:nil
+
+matcher: Fills a strategy's orders against a price-level book.
+
+Limit and market orders, Day, Gtc, Ioc, Fok, post-only, amend, cancel.
+Marketable quantity walks the shown levels and is remembered per price;
+resting quantity keeps a queue place and fills from trades. no_std, no
+allocation: the caller hands in the memory as slices.
+
+Architectures: x86_64, arm64.
+
+#+begin_src sh
+make check
+make bench
+#+end_src
+
+MIT, see LICENSE.
