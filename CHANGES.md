@@ -1,5 +1,9 @@
 ## Unreleased
 
+## Release v0.1.1
+
+- Depend on venue v0.4.0 and book v0.1.1.
+
 ## Release v0.1.0
 
 - `Engine`, `Mem`, `Ask`, `Out`, `Sink`: limit and market orders with Day,

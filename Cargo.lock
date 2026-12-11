@@ -26,8 +26,8 @@ source = "git+https://github.com/nabisan/bin_prot?tag=v0.3.0#6eda142ed0235bb8c1f
 
 [[package]]
 name = "book"
-version = "0.1.0"
-source = "git+https://github.com/nabisan/book?tag=v0.1.0#71301dadf7b17347f5741c0685151370ec8e01f9"
+version = "0.1.1"
+source = "git+https://github.com/nabisan/book?tag=v0.1.1#57d34bd59f5a9e52a8468957c28cef21d5b9ccff"
 dependencies = [
  "fixed",
  "time_ns",
@@ -58,7 +58,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "matcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "book",
  "expect_test",
@@ -101,8 +101,8 @@ dependencies = [
 
 [[package]]
 name = "venue"
-version = "0.3.1"
-source = "git+https://github.com/nabisan/venue?tag=v0.3.1#8f67c42f49cf7c5d1fab36c0660542cb967f3ab7"
+version = "0.4.0"
+source = "git+https://github.com/nabisan/venue?tag=v0.4.0#248a91e5bfc256114c5e8c5a36d340d91b3784e6"
 dependencies = [
  "async_kernel",
  "bin_prot",
