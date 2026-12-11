@@ -3,10 +3,10 @@ use std::time::Instant;
 
 use book::{Book, Change, Depth, Diff, Level, Spec, Top};
 use matcher::{
-    Ask, Config, Engine, Entry, Kind, Lane, LaneState, Mem, Out, Queue, Sink, Slot, Tif,
+    Ask, Config, Engine, Entry, Kind, Lane, LaneState, Mem, Out, Queue, Sink, Slot, Then, Tif,
 };
 use time_ns::Time;
-use venue::{ClientOrderId, InstrumentId, Px, Qty, Side, Symbol, Ts, VenueId};
+use venue::{ClientOrderId, Gap, InstrumentId, Px, Qty, Side, Symbol, Ts, VenueId};
 
 const CALLS: u32 = 2_000_000;
 
@@ -124,6 +124,113 @@ fn rest(e: &mut Engine<'_>, lane: Lane, book: &Book, orders: u64, sink: &mut Cou
     }
 }
 
+fn waiting(coid: u64, lane: Lane, side: Side, kind: Kind, tif: Tif) -> Ask {
+    Ask {
+        coid: ClientOrderId(coid),
+        lane,
+        side,
+        qty: Qty::from_int(10).expect("qty"),
+        kind,
+        tif,
+        post_only: false,
+    }
+}
+
+fn trades(e: &mut Engine<'_>, lane: Lane, book: &Book, name: &str, sink: &mut Count) {
+    report(name, CALLS, |i| {
+        let (side, px) = if i & 1 == 0 {
+            (Side::Buy, Px::lit("100.05"))
+        } else {
+            (Side::Sell, Px::lit("100"))
+        };
+        e.trade(at(i), lane, book, px, Qty::from_raw(1), Some(side), sink);
+    });
+}
+
+fn held(feed: &Feed, sink: &mut Count) {
+    let book = &feed.books[0];
+    let then = Then::Within(Px::lit("0.5"));
+    for (what, count) in [
+        ("stops", 0_u64),
+        ("stops", 1),
+        ("stops", 16),
+        ("trails", 1),
+        ("trails", 16),
+    ] {
+        let mut slots = vec![Slot::EMPTY; 64];
+        let mut index = vec![Entry::EMPTY; 128];
+        let mut lanes = vec![LaneState::EMPTY; 4];
+        let mem = Mem {
+            slots: &mut slots,
+            index: &mut index,
+            lanes: &mut lanes,
+        };
+        let queue = Queue::Behind;
+        let mut e = Engine::new(mem, Config { queue }).expect("mem");
+        let lane = e.lane(id(), Px::lit("0.05")).expect("lane");
+        let one = Qty::from_raw(1);
+        e.trade(at(0), lane, book, Px::lit("100.05"), one, None, sink);
+        for i in 0..count {
+            let away = Px::from_raw(i64::try_from(i / 2 + 1).expect("small") * 1_000_000_000);
+            let (side, trigger) = if i % 2 == 0 {
+                (Side::Sell, Px::lit("100") - away)
+            } else {
+                (Side::Buy, Px::lit("100") + away)
+            };
+            let kind = if what == "stops" {
+                Kind::Stop { trigger, then }
+            } else {
+                Kind::Trail {
+                    gap: Gap::Amount(away),
+                    step: Px::lit("0"),
+                    then,
+                }
+            };
+            e.submit(
+                at(0),
+                &waiting(2000 + i, lane, side, kind, Tif::Day),
+                book,
+                sink,
+            );
+        }
+        trades(
+            &mut e,
+            lane,
+            book,
+            &format!("trade, {count} held {what}"),
+            sink,
+        );
+        if count == 0 {
+            report("stop: submit, fire, trade back", CALLS / 4, |i| {
+                let kind = Kind::Stop {
+                    trigger: Px::lit("100"),
+                    then,
+                };
+                let ask = waiting(u64::from(i) + 9000, lane, Side::Sell, kind, Tif::Ioc);
+                e.submit(at(i), &ask, book, sink);
+                e.trade(
+                    at(i),
+                    lane,
+                    book,
+                    Px::lit("100"),
+                    one,
+                    Some(Side::Sell),
+                    sink,
+                );
+                e.trade(
+                    at(i),
+                    lane,
+                    book,
+                    Px::lit("100.05"),
+                    one,
+                    Some(Side::Buy),
+                    sink,
+                );
+            });
+        }
+    }
+}
+
 fn main() {
     let feed = feed();
     let mut sink = Count(0);
@@ -154,6 +261,7 @@ fn main() {
             e.trade(
                 at(i),
                 lane,
+                &feed.books[0],
                 Px::lit("100.05"),
                 Qty::from_raw(1),
                 Some(side),
@@ -180,5 +288,6 @@ fn main() {
             );
         });
     }
+    held(&feed, &mut sink);
     println!("events seen: {}", black_box(sink.0));
 }

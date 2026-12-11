@@ -4,7 +4,7 @@ use core::fmt;
 use book::Book;
 use venue::{InstrumentId, Px, Side};
 
-use crate::slot::Ix;
+use crate::slot::{HELD, Ix, TRAIL};
 
 pub const DEPTH: usize = 32;
 
@@ -42,6 +42,9 @@ pub struct LaneState {
     pub(crate) tick: i64,
     pub(crate) last: Option<i32>,
     pub(crate) heads: [Option<Ix>; 2],
+    pub(crate) up: Option<Ix>,
+    pub(crate) down: Option<Ix>,
+    pub(crate) trails: Option<Ix>,
     taken: [[Taken; DEPTH]; 2],
 }
 
@@ -79,8 +82,24 @@ impl LaneState {
         tick: 1,
         last: None,
         heads: [None; 2],
+        up: None,
+        down: None,
+        trails: None,
         taken: [[NOTHING; DEPTH]; 2],
     };
+
+    pub(crate) fn head(&mut self, held: u8, side: Side) -> &mut Option<Ix> {
+        if held & HELD == 0 {
+            &mut self.heads[row(side)]
+        } else if held & TRAIL != 0 {
+            &mut self.trails
+        } else {
+            match side {
+                Side::Buy => &mut self.up,
+                Side::Sell => &mut self.down,
+            }
+        }
+    }
 
     pub(crate) fn tick_of(&self, px: Px) -> Option<i32> {
         let raw = px.raw();

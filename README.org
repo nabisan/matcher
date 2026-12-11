@@ -4,8 +4,10 @@ matcher: Fills a strategy's orders against a price-level book.
 
 Limit and market orders, Day, Gtc, Ioc, Fok, post-only, amend, cancel.
 Marketable quantity walks the shown levels and is remembered per price;
-resting quantity keeps a queue place and fills from trades. no_std, no
-allocation: the caller hands in the memory as slices.
+resting quantity keeps a queue place and fills from trades. Stops and
+trailing stops wait for the last trade to reach their trigger, then run as
+a limit or a market order. no_std, no allocation: the caller hands in the
+memory as slices.
 
 Architectures: x86_64, arm64.
 

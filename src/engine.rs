@@ -3,13 +3,14 @@ use core::fmt;
 
 use book::{Action, Book, Change};
 use time_ns::Time;
-use venue::{ClientOrderId, InstrumentId, Liquidity, Px, Qty, Side};
+use venue::{ClientOrderId, Gap, InstrumentId, Liquidity, Px, Qty, Side};
 
+use crate::held::{ONE, follow, limit, reached, want};
 use crate::index::{Entry, Index};
 use crate::lane::{Lane, LaneError, LaneState, better, opposite, row};
-use crate::order::{Ask, Kind, Tif};
+use crate::order::{Ask, Kind, Then, Tif};
 use crate::out::{Out, Sink, What, Why};
-use crate::slot::{Ix, Slot, UNKNOWN};
+use crate::slot::{FRACTION, HELD, Ix, MARKET, Slot, TRAIL, UNKNOWN};
 
 #[derive(Debug)]
 pub struct Mem<'a> {
@@ -57,6 +58,7 @@ pub struct Open {
     pub filled: Qty,
     pub ahead: Option<Qty>,
     pub tif: Tif,
+    pub trigger: Option<Px>,
 }
 
 #[derive(Debug)]
@@ -74,6 +76,11 @@ struct Entering {
     side: Side,
     px: i32,
     leaves: i64,
+}
+
+enum Admitted {
+    Enters(Entering),
+    Waits,
 }
 
 struct Revised {
@@ -143,8 +150,8 @@ impl<'a> Engine<'a> {
 
     pub fn submit(&mut self, now: Time, ask: &Ask, book: &Book, sink: &mut impl Sink) {
         let coid = ask.coid;
-        let entering = match self.admit(ask, book) {
-            Ok(e) => e,
+        let admitted = match self.admit(ask, book) {
+            Ok(a) => a,
             Err(why) => {
                 sink.put(Out {
                     coid,
@@ -159,14 +166,11 @@ impl<'a> Engine<'a> {
             at: now,
             what: What::Accepted,
         });
-        let short = ask.tif == Tif::Fok
-            && self.lanes[entering.lane].open(book, ask.side, entering.px, entering.leaves)
-                < entering.leaves;
-        let got = if short {
-            0
-        } else {
-            self.take(now, &entering, book, sink)
+        let entering = match admitted {
+            Admitted::Enters(e) => e,
+            Admitted::Waits => return,
         };
+        let got = self.enter(now, &entering, ask.tif, book, sink);
         if got == entering.leaves {
             return;
         }
@@ -221,12 +225,21 @@ impl<'a> Engine<'a> {
         let ix = revised.ix;
         let old = self.slots[ix.get()];
         let lane = usize::from(old.lane);
-        let moved = revised.px != old.px || revised.qty > old.qty;
+        let held = old.is(HELD);
+        let moved = if held {
+            revised.px != old.trigger
+        } else {
+            revised.px != old.px || revised.qty > old.qty
+        };
         if moved {
             self.unlink(ix);
         }
         let slot = &mut self.slots[ix.get()];
-        slot.px = revised.px;
+        if held {
+            slot.trigger = revised.px;
+        } else {
+            slot.px = revised.px;
+        }
         slot.qty = revised.qty;
         sink.put(Out {
             coid,
@@ -237,6 +250,10 @@ impl<'a> Engine<'a> {
             },
         });
         if !moved {
+            return;
+        }
+        if held {
+            self.hang(ix);
             return;
         }
         let entering = Entering {
@@ -283,12 +300,13 @@ impl<'a> Engine<'a> {
         &mut self,
         now: Time,
         lane: Lane,
+        book: &Book,
         px: Px,
         qty: Qty,
         aggressor: Option<Side>,
         sink: &mut impl Sink,
     ) {
-        let Some(l) = self.known(lane) else {
+        let Some(l) = self.bound(lane, book) else {
             return;
         };
         let Some(t) = self.lanes[l].tick_of(px) else {
@@ -304,6 +322,9 @@ impl<'a> Engine<'a> {
         if aggressor != Some(Side::Sell) {
             self.hit(now, l, Side::Sell, t, qty.raw(), sink);
         }
+        self.fire(now, l, Side::Sell, t, book, sink);
+        self.fire(now, l, Side::Buy, t, book, sink);
+        self.trail(now, l, t, book, sink);
     }
 
     pub fn shrink(&mut self, lane: Lane, book: &Book, side: Side, px: Px, by: Qty) {
@@ -364,14 +385,16 @@ impl<'a> Engine<'a> {
 
     pub fn open(&self, coid: ClientOrderId) -> Option<Open> {
         let slot = self.slots[self.index.get(coid.0)?.get()];
+        let state = &self.lanes[usize::from(slot.lane)];
         Some(Open {
             lane: Lane(slot.lane),
             side: slot.side,
-            px: self.lanes[usize::from(slot.lane)].px_of(slot.px),
+            px: state.px_of(slot.px),
             qty: Qty::from_raw(slot.qty),
             filled: Qty::from_raw(slot.filled),
             ahead: (slot.ahead != UNKNOWN).then(|| Qty::from_raw(slot.ahead)),
             tif: slot.tif,
+            trigger: (slot.trigger != 0).then(|| state.px_of(slot.trigger)),
         })
     }
 
@@ -390,7 +413,7 @@ impl<'a> Engine<'a> {
         (self.lanes.get(l)?.instrument? == book.instrument()).then_some(l)
     }
 
-    fn admit(&self, ask: &Ask, book: &Book) -> Result<Entering, Why> {
+    fn admit(&mut self, ask: &Ask, book: &Book) -> Result<Admitted, Why> {
         let lane = self.bound(ask.lane, book).ok_or(Why::UnknownLane)?;
         let state = &self.lanes[lane];
         if !ask.qty.is_positive() {
@@ -400,6 +423,33 @@ impl<'a> Engine<'a> {
             return Err(Why::Duplicate);
         }
         let px = match ask.kind {
+            Kind::Stop { trigger, then } => {
+                let trigger = state
+                    .tick_of(trigger)
+                    .filter(|t| *t > 0)
+                    .ok_or(Why::BadPx)?;
+                let slot = Slot {
+                    trigger,
+                    ..Slot::EMPTY
+                };
+                return self.wait(ask, slot, then);
+            }
+            Kind::Trail { gap, step, then } => {
+                let (gap, held) = match gap {
+                    Gap::Amount(by) => (state.tick_of(by), TRAIL),
+                    Gap::Fraction(f) => (
+                        i32::try_from(f.raw()).ok().filter(|f| i64::from(*f) < ONE),
+                        TRAIL | FRACTION,
+                    ),
+                };
+                let slot = Slot {
+                    gap: gap.filter(|g| *g > 0).ok_or(Why::BadGap)?,
+                    step: state.tick_of(step).filter(|t| *t >= 0).ok_or(Why::BadPx)?,
+                    held,
+                    ..Slot::EMPTY
+                };
+                return self.wait(ask, slot, then);
+            }
             Kind::Limit(px) => state.tick_of(px).filter(|t| *t > 0).ok_or(Why::BadPx)?,
             Kind::Market { band } => {
                 let band = state.tick_of(band).filter(|t| *t >= 0).ok_or(Why::BadPx)?;
@@ -422,13 +472,48 @@ impl<'a> Engine<'a> {
         if matches!(ask.tif, Tif::Day | Tif::Gtc) && self.free.is_none() {
             return Err(Why::Full);
         }
-        Ok(Entering {
+        Ok(Admitted::Enters(Entering {
             coid: ask.coid,
             lane,
             side: ask.side,
             px,
             leaves: ask.qty.raw(),
-        })
+        }))
+    }
+
+    fn wait(&mut self, ask: &Ask, slot: Slot, then: Then) -> Result<Admitted, Why> {
+        let state = &self.lanes[usize::from(ask.lane.0)];
+        let (past, how) = match then {
+            Then::Market { band } => (band, MARKET),
+            Then::Within(by) => (by, 0),
+        };
+        let mut slot = Slot {
+            coid: ask.coid.0,
+            qty: ask.qty.raw(),
+            ahead: UNKNOWN,
+            within: state.tick_of(past).filter(|t| *t >= 0).ok_or(Why::BadPx)?,
+            lane: ask.lane.0,
+            side: ask.side,
+            tif: ask.tif,
+            held: slot.held | HELD | how,
+            ..slot
+        };
+        if ask.post_only {
+            return Err(Why::WouldTake);
+        }
+        if let Some(last) = state.last {
+            if slot.is(TRAIL) {
+                slot.trigger = want(&slot, last).ok_or(Why::BadGap)?;
+            } else if reached(slot.side, last, slot.trigger) {
+                return Err(Why::Through);
+            }
+        }
+        let ix = self.free.ok_or(Why::Full)?;
+        self.free = self.slots[ix.get()].next;
+        self.slots[ix.get()] = slot;
+        self.index.insert(slot.coid, ix);
+        self.hang(ix);
+        Ok(Admitted::Waits)
     }
 
     fn revise(
@@ -444,18 +529,24 @@ impl<'a> Engine<'a> {
         if state.instrument != Some(book.instrument()) {
             return Err(Why::UnknownLane);
         }
+        let held = slot.is(HELD);
+        let from = if held { slot.trigger } else { slot.px };
         let to = match px {
+            Some(_) if slot.is(TRAIL) => return Err(Why::BadPx),
             Some(p) => state.tick_of(p).filter(|t| *t > 0).ok_or(Why::BadPx)?,
-            None => slot.px,
+            None => from,
         };
         let total = qty.map_or(slot.qty, Qty::raw);
         if total <= slot.filled {
             return Err(Why::BadQty);
         }
-        if to == slot.px && total == slot.qty {
+        if to == from && total == slot.qty {
             return Err(Why::NoChange);
         }
-        if slot.post && to != slot.px && state.crosses(book, slot.side, to) {
+        if held && to != from && state.last.is_some_and(|t| reached(slot.side, t, to)) {
+            return Err(Why::Through);
+        }
+        if slot.post && to != from && state.crosses(book, slot.side, to) {
             return Err(Why::WouldTake);
         }
         Ok(Revised {
@@ -463,6 +554,23 @@ impl<'a> Engine<'a> {
             px: to,
             qty: total,
         })
+    }
+
+    fn enter(
+        &mut self,
+        now: Time,
+        e: &Entering,
+        tif: Tif,
+        book: &Book,
+        sink: &mut impl Sink,
+    ) -> i64 {
+        let short =
+            tif == Tif::Fok && self.lanes[e.lane].open(book, e.side, e.px, e.leaves) < e.leaves;
+        if short {
+            0
+        } else {
+            self.take(now, e, book, sink)
+        }
     }
 
     fn take(&mut self, now: Time, e: &Entering, book: &Book, sink: &mut impl Sink) -> i64 {
@@ -507,13 +615,33 @@ impl<'a> Engine<'a> {
             prev = next;
             next = other.next;
         }
+        self.slots[ix.get()].ahead = ahead;
+        self.link(ix, prev, next);
+    }
+
+    fn hang(&mut self, ix: Ix) {
+        let slot = self.slots[ix.get()];
+        let mut prev = None;
+        let mut next = *self.lanes[usize::from(slot.lane)].head(slot.held, slot.side);
+        while let Some(j) = next {
+            let other = &self.slots[j.get()];
+            if !slot.is(TRAIL) && better(opposite(slot.side), slot.trigger, other.trigger) {
+                break;
+            }
+            prev = next;
+            next = other.next;
+        }
+        self.link(ix, prev, next);
+    }
+
+    fn link(&mut self, ix: Ix, prev: Option<Ix>, next: Option<Ix>) {
         let own = &mut self.slots[ix.get()];
-        own.ahead = ahead;
         own.prev = prev;
         own.next = next;
+        let (lane, held, side) = (usize::from(own.lane), own.held, own.side);
         match prev {
             Some(p) => self.slots[p.get()].next = Some(ix),
-            None => self.lanes[l].heads[row(slot.side)] = Some(ix),
+            None => *self.lanes[lane].head(held, side) = Some(ix),
         }
         if let Some(n) = next {
             self.slots[n.get()].prev = Some(ix);
@@ -524,7 +652,7 @@ impl<'a> Engine<'a> {
         let slot = self.slots[ix.get()];
         match slot.prev {
             Some(p) => self.slots[p.get()].next = slot.next,
-            None => self.lanes[usize::from(slot.lane)].heads[row(slot.side)] = slot.next,
+            None => *self.lanes[usize::from(slot.lane)].head(slot.held, slot.side) = slot.next,
         }
         if let Some(n) = slot.next {
             self.slots[n.get()].prev = slot.prev;
@@ -604,6 +732,78 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn fire(&mut self, now: Time, l: usize, side: Side, t: i32, book: &Book, sink: &mut impl Sink) {
+        loop {
+            let head = match side {
+                Side::Buy => self.lanes[l].up,
+                Side::Sell => self.lanes[l].down,
+            };
+            match head {
+                Some(ix) if reached(side, t, self.slots[ix.get()].trigger) => {
+                    self.run(now, ix, t, book, sink);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn trail(&mut self, now: Time, l: usize, t: i32, book: &Book, sink: &mut impl Sink) {
+        let mut next = self.lanes[l].trails;
+        while let Some(ix) = next {
+            let slot = &mut self.slots[ix.get()];
+            next = slot.next;
+            if slot.trigger != 0 && reached(slot.side, t, slot.trigger) {
+                self.run(now, ix, t, book, sink);
+            } else {
+                follow(slot, t);
+            }
+        }
+    }
+
+    fn run(&mut self, now: Time, ix: Ix, last: i32, book: &Book, sink: &mut impl Sink) {
+        self.unlink(ix);
+        let held = self.slots[ix.get()];
+        let lane = usize::from(held.lane);
+        let coid = ClientOrderId(held.coid);
+        sink.put(Out {
+            coid,
+            at: now,
+            what: What::Triggered {
+                trigger: self.lanes[lane].px_of(held.trigger),
+            },
+        });
+        let entering = Entering {
+            coid,
+            lane,
+            side: held.side,
+            px: limit(&held, last),
+            leaves: held.qty,
+        };
+        let got = self.enter(now, &entering, held.tif, book, sink);
+        if got < held.qty && matches!(held.tif, Tif::Day | Tif::Gtc) {
+            self.slots[ix.get()] = Slot {
+                coid: held.coid,
+                qty: held.qty,
+                filled: got,
+                px: entering.px,
+                lane: held.lane,
+                side: held.side,
+                tif: held.tif,
+                ..Slot::EMPTY
+            };
+            self.join(ix, book);
+            return;
+        }
+        if got < held.qty {
+            sink.put(Out {
+                coid,
+                at: now,
+                what: What::Canceled,
+            });
+        }
+        self.release(ix);
+    }
+
     fn each_at(&mut self, l: usize, side: Side, t: i32, mut f: impl FnMut(&mut Slot)) {
         let mut next = self.lanes[l].heads[row(side)];
         while let Some(ix) = next {
@@ -630,8 +830,10 @@ impl<'a> Engine<'a> {
             if lane.is_some_and(|only| usize::from(only.0) != l) {
                 continue;
             }
-            for side in [Side::Buy, Side::Sell] {
-                let mut next = self.lanes[l].heads[row(side)];
+            let state = &self.lanes[l];
+            let [bids, asks] = state.heads;
+            for head in [bids, asks, state.down, state.up, state.trails] {
+                let mut next = head;
                 while let Some(ix) = next {
                     let slot = self.slots[ix.get()];
                     next = slot.next;

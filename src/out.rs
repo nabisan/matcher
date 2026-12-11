@@ -14,6 +14,8 @@ pub enum Why {
     WouldTake,
     NoChange,
     Full,
+    Through,
+    BadGap,
 }
 
 impl fmt::Display for Why {
@@ -28,6 +30,8 @@ impl fmt::Display for Why {
             Why::WouldTake => "would take",
             Why::NoChange => "no change",
             Why::Full => "full",
+            Why::Through => "through",
+            Why::BadGap => "bad gap",
         })
     }
 }
@@ -50,6 +54,9 @@ pub enum What {
     Canceled,
     CancelRejected(Why),
     Expired,
+    Triggered {
+        trigger: Px,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

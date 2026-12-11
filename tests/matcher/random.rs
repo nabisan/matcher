@@ -1,13 +1,14 @@
 use book::{Action, Attrib, Book, Change, Diff, Inferred, Level, Msg, Reason, Top};
 use expect_test::expect;
-use matcher::{Ask, DEPTH, Kind, Lane, Out, Queue, Sink, Tif, What, Why};
+use matcher::{Ask, DEPTH, Kind, Lane, Out, Queue, Sink, Then, Tif, What, Why};
 use time_ns::Time;
-use venue::{ClientOrderId, Liquidity, Px, Qty, Side, Ts};
+use venue::{ClientOrderId, Gap, Liquidity, Px, Qty, Side, Ts};
 
 use crate::common::{Store, at, id, line, px, spec};
+use crate::waits::Wait;
 
-const TICK: i64 = 50_000_000;
-const UNIT: i64 = 1_000_000_000;
+pub(crate) const TICK: i64 = 50_000_000;
+pub(crate) const UNIT: i64 = 1_000_000_000;
 
 struct Rng(u64);
 
@@ -53,14 +54,30 @@ struct Mine {
     joined: u64,
 }
 
-struct Model {
+pub(crate) struct Model {
     queue: Queue,
     slots: usize,
     orders: Vec<Mine>,
+    pub(crate) held: Vec<Wait>,
     taken: Vec<(Side, i64, i64)>,
-    last: Option<i64>,
+    pub(crate) last: Option<i64>,
     joins: u64,
+    pub(crate) arrivals: u64,
     out: Vec<Out>,
+}
+
+pub(crate) enum Entry {
+    Now(i64),
+    Later(Wait),
+}
+
+pub(crate) struct Entering {
+    pub(crate) coid: u64,
+    pub(crate) side: Side,
+    pub(crate) limit: i64,
+    pub(crate) qty: i64,
+    pub(crate) tif: Tif,
+    pub(crate) post: bool,
 }
 
 fn away(side: Side) -> Side {
@@ -70,11 +87,11 @@ fn away(side: Side) -> Side {
     }
 }
 
-fn ticks(p: Px) -> Option<i64> {
+pub(crate) fn ticks(p: Px) -> Option<i64> {
     (p.raw() % TICK == 0).then_some(p.raw() / TICK)
 }
 
-fn price(t: i64) -> Px {
+pub(crate) fn price(t: i64) -> Px {
     Px::from_raw(t * TICK)
 }
 
@@ -101,14 +118,16 @@ impl Model {
             queue,
             slots,
             orders: Vec::new(),
+            held: Vec::new(),
             taken: Vec::new(),
             last: None,
             joins: 0,
+            arrivals: 0,
             out: Vec::new(),
         }
     }
 
-    fn say(&mut self, coid: u64, now: Time, what: What) {
+    pub(crate) fn say(&mut self, coid: u64, now: Time, what: What) {
         self.out.push(Out {
             coid: ClientOrderId(coid),
             at: now,
@@ -226,14 +245,24 @@ impl Model {
         own.joined = joined;
     }
 
-    fn admit(&self, ask: &Ask, book: &Book) -> Result<i64, Why> {
+    pub(crate) fn open(&self) -> usize {
+        self.orders.len() + self.held.len()
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.open() == self.slots
+    }
+
+    fn admit(&self, ask: &Ask, book: &Book) -> Result<Entry, Why> {
         if !ask.qty.is_positive() {
             return Err(Why::BadQty);
         }
-        if self.orders.iter().any(|o| o.coid == ask.coid.0) {
+        if self.orders.iter().any(|o| o.coid == ask.coid.0) || self.waits(ask.coid.0) {
             return Err(Why::Duplicate);
         }
         let limit = match ask.kind {
+            Kind::Stop { trigger, then } => return self.stop(ask, trigger, then),
+            Kind::Trail { gap, step, then } => return self.trailing(ask, gap, step, then),
             Kind::Limit(p) => ticks(p).filter(|t| *t > 0).ok_or(Why::BadPx)?,
             Kind::Market { band } => {
                 let band = ticks(band).filter(|t| *t >= 0).ok_or(Why::BadPx)?;
@@ -248,45 +277,63 @@ impl Model {
         if ask.post_only && Model::crosses(book, ask.side, limit) {
             return Err(Why::WouldTake);
         }
-        if matches!(ask.tif, Tif::Day | Tif::Gtc) && self.orders.len() == self.slots {
+        if matches!(ask.tif, Tif::Day | Tif::Gtc) && self.full() {
             return Err(Why::Full);
         }
-        Ok(limit)
+        Ok(Entry::Now(limit))
     }
 
     fn submit(&mut self, now: Time, ask: &Ask, book: &Book) {
         let coid = ask.coid.0;
-        let limit = match self.admit(ask, book) {
-            Ok(limit) => limit,
+        let entry = match self.admit(ask, book) {
+            Ok(entry) => entry,
             Err(why) => return self.say(coid, now, What::Rejected(why)),
         };
         self.say(coid, now, What::Accepted);
-        let want = ask.qty.raw();
+        match entry {
+            Entry::Later(wait) => self.hold(wait),
+            Entry::Now(limit) => self.enter(
+                now,
+                &Entering {
+                    coid,
+                    side: ask.side,
+                    limit,
+                    qty: ask.qty.raw(),
+                    tif: ask.tif,
+                    post: ask.post_only,
+                },
+                book,
+            ),
+        }
+    }
+
+    pub(crate) fn enter(&mut self, now: Time, e: &Entering, book: &Book) {
+        let (coid, want) = (e.coid, e.qty);
         let enough: i64 = self
-            .sweep(book, ask.side, limit, want, false)
+            .sweep(book, e.side, e.limit, want, false)
             .iter()
             .map(|f| f.1)
             .sum();
-        let got = if ask.tif == Tif::Fok && enough < want {
+        let got = if e.tif == Tif::Fok && enough < want {
             0
         } else {
-            self.take(now, coid, (ask.side, limit, want), book)
+            self.take(now, coid, (e.side, e.limit, want), book)
         };
         if got == want {
             return;
         }
-        if matches!(ask.tif, Tif::Ioc | Tif::Fok) {
+        if matches!(e.tif, Tif::Ioc | Tif::Fok) {
             return self.say(coid, now, What::Canceled);
         }
         self.orders.push(Mine {
             coid,
-            side: ask.side,
-            tick: limit,
+            side: e.side,
+            tick: e.limit,
             qty: want,
             filled: got,
             ahead: None,
-            tif: ask.tif,
-            post: ask.post_only,
+            tif: e.tif,
+            post: e.post,
             joined: 0,
         });
         self.place(coid, book);
@@ -322,6 +369,9 @@ impl Model {
     }
 
     fn amend(&mut self, now: Time, coid: u64, p: Option<Px>, qty: Option<Qty>, book: &Book) {
+        if self.waits(coid) {
+            return self.retarget(now, coid, p, qty);
+        }
         let (to, total) = match self.revise(coid, p, qty, book) {
             Ok(r) => r,
             Err(why) => return self.say(coid, now, What::AmendRejected(why)),
@@ -353,8 +403,9 @@ impl Model {
     }
 
     fn cancel(&mut self, now: Time, coid: u64) {
-        if self.orders.iter().any(|o| o.coid == coid) {
+        if self.orders.iter().any(|o| o.coid == coid) || self.waits(coid) {
             self.drop_order(coid);
+            self.held.retain(|w| w.coid != coid);
             self.say(coid, now, What::Canceled);
         } else {
             self.say(coid, now, What::CancelRejected(Why::UnknownOrder));
@@ -371,6 +422,13 @@ impl Model {
                 self.drop_order(coid);
                 self.say(coid, now, what);
             }
+        }
+        for w in self.lined(|_| true) {
+            if day_only && w.tif != Tif::Day {
+                continue;
+            }
+            self.held.retain(|h| h.coid != w.coid);
+            self.say(w.coid, now, what);
         }
     }
 
@@ -393,7 +451,7 @@ impl Model {
         }
     }
 
-    fn trade(&mut self, now: Time, p: Px, qty: Qty, aggressor: Option<Side>) {
+    fn trade(&mut self, now: Time, book: &Book, p: Px, qty: Qty, aggressor: Option<Side>) {
         let Some(t) = ticks(p) else {
             return;
         };
@@ -427,6 +485,7 @@ impl Model {
                 }
             }
         }
+        self.stops(now, t, book);
     }
 
     fn shrink(&mut self, book: &Book, side: Side, p: Px, by: Qty) {
@@ -513,6 +572,7 @@ struct Tally {
     events: usize,
     fills: usize,
     rejects: usize,
+    fired: usize,
     peak: usize,
     digest: u64,
 }
@@ -532,6 +592,7 @@ struct Run<'a> {
     step: i64,
     mid: i64,
     next: u64,
+    held: bool,
 }
 
 impl Run<'_> {
@@ -550,17 +611,30 @@ impl Run<'_> {
                     o.filled.raw(),
                     o.ahead.map(Qty::raw),
                     o.tif,
+                    o.trigger,
                 )
             });
-            let want = self
+            let resting = self
                 .model
                 .orders
                 .iter()
                 .find(|o| o.coid == coid)
-                .map(|o| (o.side, price(o.tick), o.qty, o.filled, o.ahead, o.tif));
+                .map(|o| (o.side, price(o.tick), o.qty, o.filled, o.ahead, o.tif, None));
+            let waiting = self.model.held.iter().find(|w| w.coid == coid).map(|w| {
+                (
+                    w.side,
+                    price(0),
+                    w.qty,
+                    0,
+                    None,
+                    w.tif,
+                    w.trigger.map(price),
+                )
+            });
+            let want = resting.or(waiting);
             assert_eq!(got, want, "seed {seed} step {step}: {what}: c{coid}");
         }
-        self.tally.peak = self.tally.peak.max(self.model.orders.len());
+        self.tally.peak = self.tally.peak.max(self.model.open());
         for out in self.keep.0.drain(..) {
             self.tally.events += 1;
             match out.what {
@@ -568,6 +642,7 @@ impl Run<'_> {
                 What::Rejected(_) | What::AmendRejected(_) | What::CancelRejected(_) => {
                     self.tally.rejects += 1;
                 }
+                What::Triggered { .. } => self.tally.fired += 1,
                 _ => {}
             }
             for b in line(&out).bytes() {
@@ -579,11 +654,50 @@ impl Run<'_> {
     }
 
     fn pick(&self, r: &mut Rng) -> u64 {
-        let live = &self.model.orders;
+        let resting = self.model.orders.iter().map(|o| o.coid);
+        let live: Vec<u64> = resting
+            .chain(self.model.held.iter().map(|w| w.coid))
+            .collect();
         if live.is_empty() || r.below(8) == 0 {
             u64::try_from(r.below(40)).expect("small") + 101
         } else {
-            live[usize::try_from(r.below(live.len() as u64)).expect("small")].coid
+            live[usize::try_from(r.below(live.len() as u64)).expect("small")]
+        }
+    }
+
+    fn waiting(r: &mut Rng, near: i64) -> Kind {
+        let ticks = |r: &mut Rng, n: u64| Px::from_raw(r.below(n) * TICK);
+        let past = match r.below(8) {
+            0 => Px::from_raw(1),
+            _ => ticks(r, 4),
+        };
+        let then = if r.below(2) == 0 {
+            Then::Within(past)
+        } else {
+            Then::Market { band: past }
+        };
+        match r.below(10) {
+            0..=4 => Kind::Stop {
+                trigger: price(near),
+                then,
+            },
+            5 => Kind::Stop {
+                trigger: Px::from_raw(near * TICK + 1),
+                then,
+            },
+            6 | 7 => Kind::Trail {
+                gap: Gap::Amount(ticks(r, 5)),
+                step: ticks(r, 3),
+                then,
+            },
+            _ => Kind::Trail {
+                gap: Gap::Fraction(Px::from_raw(
+                    [0, 400_000, 1_000_000, 2_500_000, UNIT]
+                        [usize::try_from(r.below(5)).expect("small")],
+                )),
+                step: ticks(r, 3),
+                then,
+            },
         }
     }
 
@@ -608,9 +722,16 @@ impl Run<'_> {
         for i in &self.inferred {
             match *i {
                 Inferred::Trade { px, qty, aggressor } => {
-                    self.engine
-                        .trade(now, self.lane, px, qty, Some(aggressor), &mut self.keep);
-                    self.model.trade(now, px, qty, Some(aggressor));
+                    self.engine.trade(
+                        now,
+                        self.lane,
+                        &self.book,
+                        px,
+                        qty,
+                        Some(aggressor),
+                        &mut self.keep,
+                    );
+                    self.model.trade(now, &self.book, px, qty, Some(aggressor));
                 }
                 Inferred::Cancel { side, px, qty } => {
                     self.engine.shrink(self.lane, &self.book, side, px, qty);
@@ -638,9 +759,16 @@ impl Run<'_> {
             1 => Some(Side::Sell),
             _ => None,
         };
-        self.engine
-            .trade(now, self.lane, p, qty, aggressor, &mut self.keep);
-        self.model.trade(now, p, qty, aggressor);
+        self.engine.trade(
+            now,
+            self.lane,
+            &self.book,
+            p,
+            qty,
+            aggressor,
+            &mut self.keep,
+        );
+        self.model.trade(now, &self.book, p, qty, aggressor);
         self.check("trade");
     }
 
@@ -661,6 +789,11 @@ impl Run<'_> {
             },
             6 => Kind::Limit(Px::from_raw(near * TICK + 1)),
             _ => Kind::Limit(price(near)),
+        };
+        let kind = if self.held && r.below(3) == 0 {
+            Run::waiting(r, near)
+        } else {
+            kind
         };
         let ask = Ask {
             coid: ClientOrderId(coid),
@@ -730,7 +863,7 @@ impl Run<'_> {
     }
 }
 
-fn run(seed: u64, queue: Queue, steps: i64) -> Tally {
+fn run(seed: u64, queue: Queue, steps: i64, held: bool) -> Tally {
     const SLOTS: usize = 12;
     let mut store = Store::new(SLOTS, 32, 1);
     let mut engine = store.engine(queue);
@@ -748,6 +881,7 @@ fn run(seed: u64, queue: Queue, steps: i64) -> Tally {
             events: 0,
             fills: 0,
             rejects: 0,
+            fired: 0,
             peak: 0,
             digest: 0xcbf2_9ce4_8422_2325,
         },
@@ -756,6 +890,7 @@ fn run(seed: u64, queue: Queue, steps: i64) -> Tally {
         step: 0,
         mid: 2000,
         next: 100,
+        held,
     };
     let mut r = Rng(seed);
     for step in 1..=steps {
@@ -776,7 +911,7 @@ fn run(seed: u64, queue: Queue, steps: i64) -> Tally {
 pub(crate) fn against_reference() {
     for queue in [Queue::Behind, Queue::ProRata] {
         for seed in [1, 2, 3] {
-            let t = run(seed, queue, 40_000);
+            let t = run(seed, queue, 40_000, false);
             println!(
                 "{queue:?} seed {seed}: 40000 steps, {} events, {} fills, {} rejects, most open {}, digest {:016x}",
                 t.events, t.fills, t.rejects, t.peak, t.digest
@@ -791,6 +926,28 @@ pub(crate) fn against_reference() {
         ProRata seed 1: 40000 steps, 32253 events, 8574 fills, 4825 rejects, most open 11, digest ffaf38d78de0d4f6
         ProRata seed 2: 40000 steps, 31985 events, 8588 fills, 4820 rejects, most open 12, digest 6dca3a909d7b1e76
         ProRata seed 3: 40000 steps, 32029 events, 8601 fills, 4927 rejects, most open 12, digest 0d831cd4bd76770b
+        "
+    );
+}
+
+pub(crate) fn stops_against_reference() {
+    for queue in [Queue::Behind, Queue::ProRata] {
+        for seed in [1, 2, 3] {
+            let t = run(seed, queue, 40_000, true);
+            println!(
+                "{queue:?} seed {seed}: 40000 steps, {} events, {} fills, {} rejects, {} triggered, most open {}, digest {:016x}",
+                t.events, t.fills, t.rejects, t.fired, t.peak, t.digest
+            );
+        }
+    }
+    expect!(
+        r"
+        Behind seed 1: 40000 steps, 29566 events, 6383 fills, 7305 rejects, 621 triggered, most open 12, digest b7dd639178b68c42
+        Behind seed 2: 40000 steps, 29886 events, 6619 fills, 7283 rejects, 674 triggered, most open 12, digest 94676336a556f5e2
+        Behind seed 3: 40000 steps, 30047 events, 6742 fills, 7375 rejects, 699 triggered, most open 12, digest f09e1d2956cfa970
+        ProRata seed 1: 40000 steps, 29569 events, 6386 fills, 7305 rejects, 621 triggered, most open 12, digest fb34f5ff4124c87d
+        ProRata seed 2: 40000 steps, 29886 events, 6619 fills, 7283 rejects, 674 triggered, most open 12, digest 94676336a556f5e2
+        ProRata seed 3: 40000 steps, 30048 events, 6743 fills, 7375 rejects, 699 triggered, most open 12, digest 52cfb7289b0fd378
         "
     );
 }

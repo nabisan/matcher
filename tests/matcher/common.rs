@@ -1,9 +1,9 @@
 use book::{Attrib, Book, Depth, Diff, Inferred, Level, Spec, Top};
 use matcher::{
-    Ask, Config, Engine, Entry, Kind, Lane, LaneState, Mem, Out, Queue, Sink, Slot, Tif, What,
+    Ask, Config, Engine, Entry, Kind, Lane, LaneState, Mem, Out, Queue, Sink, Slot, Then, Tif, What,
 };
 use time_ns::Time;
-use venue::{ClientOrderId, InstrumentId, Liquidity, Px, Qty, Side, Symbol, Ts, VenueId};
+use venue::{ClientOrderId, Gap, InstrumentId, Liquidity, Px, Qty, Side, Symbol, Ts, VenueId};
 
 const START: i64 = 1_800_000_000_000_000_000;
 
@@ -75,8 +75,64 @@ pub(crate) fn line(o: &Out) -> String {
         What::Canceled => "canceled".to_owned(),
         What::CancelRejected(why) => format!("cancel rejected: {why}"),
         What::Expired => "expired".to_owned(),
+        What::Triggered { trigger } => format!("triggered @ {}", n(trigger)),
     };
     format!("t{ms} {} {what}", o.coid)
+}
+
+fn then(t: Then) -> String {
+    match t {
+        Then::Market { band } => format!("market band {}", n(band)),
+        Then::Within(by) => format!("within {}", n(by)),
+    }
+}
+
+pub(crate) fn kind(k: Kind) -> String {
+    match k {
+        Kind::Limit(p) => format!("limit {}", n(p)),
+        Kind::Market { band } => format!("market band {}", n(band)),
+        Kind::Stop { trigger, then: t } => format!("stop {} then {}", n(trigger), then(t)),
+        Kind::Trail { gap, step, then: t } => format!(
+            "trail {} step {} then {}",
+            match gap {
+                Gap::Amount(by) => n(by),
+                Gap::Fraction(f) => format!("{} %", n(f * 100)),
+            },
+            n(step),
+            then(t)
+        ),
+    }
+}
+
+pub(crate) fn within(by: &str) -> Then {
+    Then::Within(px(by))
+}
+
+pub(crate) fn market(band: &str) -> Then {
+    Then::Market { band: px(band) }
+}
+
+pub(crate) fn stop(trigger: &str, then: Then) -> Kind {
+    Kind::Stop {
+        trigger: px(trigger),
+        then,
+    }
+}
+
+pub(crate) fn pct(gap: &str, step: &str, then: Then) -> Kind {
+    Kind::Trail {
+        gap: Gap::Fraction(px(gap)),
+        step: px(step),
+        then,
+    }
+}
+
+pub(crate) fn by(gap: &str, step: &str, then: Then) -> Kind {
+    Kind::Trail {
+        gap: Gap::Amount(px(gap)),
+        step: px(step),
+        then,
+    }
 }
 
 pub(crate) struct Print;
@@ -210,7 +266,15 @@ impl Desk {
             match *i {
                 Inferred::Trade { px, qty, aggressor } => {
                     println!("  trade {} @ {}, {aggressor} aggressor", n(qty), n(px));
-                    e.trade(now, self.lane, px, qty, Some(aggressor), &mut Print);
+                    e.trade(
+                        now,
+                        self.lane,
+                        &self.book,
+                        px,
+                        qty,
+                        Some(aggressor),
+                        &mut Print,
+                    );
                 }
                 Inferred::Cancel { side, px, qty } => {
                     println!("  cancel {side} {} @ {}", n(qty), n(px));
@@ -252,6 +316,24 @@ impl Desk {
         self.send(e, &ask);
     }
 
+    pub(crate) fn hold(&mut self, e: &mut Engine<'_>, coid: u64, side: Side, kind: Kind) {
+        let ask = self.ask(coid, side, "10", kind, Tif::Day);
+        self.send(e, &ask);
+    }
+
+    pub(crate) fn posted(
+        &mut self,
+        e: &mut Engine<'_>,
+        coid: u64,
+        side: Side,
+        qty: &str,
+        kind: Kind,
+    ) {
+        let mut ask = self.ask(coid, side, qty, kind, Tif::Day);
+        ask.post_only = true;
+        self.send(e, &ask);
+    }
+
     pub(crate) fn post(&mut self, e: &mut Engine<'_>, coid: u64, side: Side, qty: &str, p: &str) {
         let mut ask = self.ask(coid, side, qty, Kind::Limit(px(p)), Tif::Day);
         ask.post_only = true;
@@ -260,10 +342,7 @@ impl Desk {
 
     fn send(&mut self, e: &mut Engine<'_>, ask: &Ask) {
         let now = self.now();
-        let what = match ask.kind {
-            Kind::Limit(p) => format!("limit {}", n(p)),
-            Kind::Market { band } => format!("market band {}", n(band)),
-        };
+        let what = kind(ask.kind);
         let tif = match ask.tif {
             Tif::Day => "day",
             Tif::Gtc => "gtc",
@@ -290,7 +369,15 @@ impl Desk {
         let now = self.now();
         let who = aggressor.map_or("unknown".to_owned(), |s| s.to_string());
         println!("trade {qty} @ {p}, {who} aggressor");
-        e.trade(now, self.lane, px(p), q(qty), aggressor, &mut Print);
+        e.trade(
+            now,
+            self.lane,
+            &self.book,
+            px(p),
+            q(qty),
+            aggressor,
+            &mut Print,
+        );
     }
 
     pub(crate) fn amend(
@@ -355,6 +442,13 @@ impl Desk {
 
 pub(crate) fn own(e: &Engine<'_>, coid: u64) {
     match e.open(ClientOrderId(coid)) {
+        Some(o) if o.px.is_zero() => println!(
+            "  c{coid}: {} {} held, {}",
+            o.side,
+            n(o.qty),
+            o.trigger
+                .map_or("no trigger".to_owned(), |t| format!("trigger {}", n(t)))
+        ),
         Some(o) => println!(
             "  c{coid}: {} {} @ {}, filled {}, ahead {}",
             o.side,

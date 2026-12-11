@@ -5,6 +5,10 @@ use venue::Side;
 use crate::order::Tif;
 
 pub(crate) const UNKNOWN: i64 = i64::MAX;
+pub(crate) const HELD: u8 = 1;
+pub(crate) const TRAIL: u8 = 2;
+pub(crate) const FRACTION: u8 = 4;
+pub(crate) const MARKET: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ix(NonZeroU16);
@@ -31,12 +35,17 @@ pub struct Slot {
     pub(crate) filled: i64,
     pub(crate) ahead: i64,
     pub(crate) px: i32,
+    pub(crate) trigger: i32,
+    pub(crate) gap: i32,
+    pub(crate) step: i32,
+    pub(crate) within: i32,
     pub(crate) next: Option<Ix>,
     pub(crate) prev: Option<Ix>,
     pub(crate) lane: u16,
     pub(crate) side: Side,
     pub(crate) tif: Tif,
     pub(crate) post: bool,
+    pub(crate) held: u8,
 }
 
 impl Slot {
@@ -46,14 +55,24 @@ impl Slot {
         filled: 0,
         ahead: 0,
         px: 0,
+        trigger: 0,
+        gap: 0,
+        step: 0,
+        within: 0,
         next: None,
         prev: None,
         lane: 0,
         side: Side::Buy,
         tif: Tif::Day,
         post: false,
+        held: 0,
     };
+
+    pub(crate) fn is(&self, how: u8) -> bool {
+        self.held & how != 0
+    }
 }
 
 const _: () = assert!(size_of::<Slot>() == 64);
 const _: () = assert!(size_of::<Option<Ix>>() == 2);
+const _: () = assert!(core::mem::offset_of!(Slot, held) == 61);
